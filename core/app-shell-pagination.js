@@ -1307,16 +1307,6 @@
   };
 
   const importedModuleId = (source, alias) => {
-    // Deferred imports expose exports through alias.a. Only follow that
-    // accessor for an unambiguous mode-8 import from this factory's loader.
-    if (alias.endsWith(".a")) {
-      const loader = source.match(/^[^(]*\(\s*[$\w]+\s*,\s*[$\w]+\s*,\s*([$\w]+)\s*\)/)?.[1];
-      const imports = [...source.matchAll(/(?:^|[^$\w.])([$\w]+)\s*=\s*([$\w]+)(\.zO)?\(\s*["']([^"']+)["']\s*(?:,\s*(\d+)\s*)?\)/g)]
-        .filter((match) => match[1] === alias.slice(0, -2));
-      if (imports.length !== 1) return null;
-      const [, , owner, helper, id, mode] = imports[0];
-      return owner === loader && helper && mode === "8" ? id : null;
-    }
     const name = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const imports = [...source.matchAll(new RegExp(
       `(?:^|[^$\\w])${name}\\s*=\\s*[$\\w]+\\(\\s*["']([^"']+)["']\\s*\\)`, "g",
@@ -1324,9 +1314,37 @@
     const ids = new Set(imports.map((match) => match[1]));
     return ids.size === 1 ? ids.values().next().value : null;
   };
-  const importedExports = (candidate, source, alias) => {
-    const id = importedModuleId(source, alias);
-    return id === null ? null : candidate.c?.[id]?.exports;
+  // Normalize alias.getter.name to a distinct alias.name so the existing
+  // matchers handle deferred imports without rewriting ordinary member chains.
+  const normalizeDeferredImports = (factory, source = factory) => {
+    const deferred = new Map();
+    const loader = factory.match(/^[^(]*\(\s*[$\w]+\s*,\s*[$\w]+\s*,\s*([$\w]+)\s*\)/)?.[1];
+    if (!loader || !factory.includes(".zO(")) return { source, deferred };
+    const aliases = new Map();
+    for (const [, alias, owner, helper, id, mode] of factory.matchAll(
+      /(?:^|[^$\w.])([$\w]+)\s*=\s*([$\w]+)(\.zO)?\(\s*["']([^"']+)["']\s*(?:,\s*(\d+)\s*)?\)/g,
+    )) {
+      const valid = owner === loader && helper && mode === "8" && !aliases.has(alias);
+      aliases.set(alias, valid ? id : null);
+    }
+    const normalized = source.replace(/(?<![$\w.])([$\w]+)\.a\./g, (match, alias) => {
+      const id = aliases.get(alias);
+      const name = "__vaLazy_" + alias;
+      if (!id || factory.includes(name)) return match;
+      deferred.set(name, id);
+      return name + ".";
+    });
+    return { source: normalized, deferred };
+  };
+  const moduleExports = (candidate, id, deferred) => {
+    // Reading the module cache bypasses the native deferred getter.
+    // Initialize only registered dependencies of the editor or activity guard.
+    if (deferred && !Object.hasOwn(candidate.c, id) && Object.hasOwn(candidate.m, id)) candidate(id);
+    return candidate.c?.[id]?.exports;
+  };
+  const importedExports = (candidate, source, alias, deferred) => {
+    const id = deferred?.get(alias) ?? importedModuleId(source, alias);
+    return id === null ? null : moduleExports(candidate, id, deferred?.has(alias));
   };
 
   const resolveNativeIcons = (candidate) => {
@@ -1546,8 +1564,8 @@
 
   const scanConversationActivity = () => {
     if (activityAdapter || !switcher) return;
-    // Follow the signals used by this exact native selector, rather than
-    // guessing busy state from DOM changes or initializing other modules.
+    // Resolve the activity dependency only after both reads and the
+    // classifier agree on the selector's scope, state module and ID.
     try {
       const selectorSource = candidateSource(switcher).replace(/\s+/g, "");
       // A barrel can re-export the same selector but its local variable names
@@ -1556,17 +1574,18 @@
       const factory = switcherModuleIds.map(id => candidateSource(runtime.m?.[id]))
         .find(source => source.replace(/\s+/g, "").includes(selectorSource));
       const matches = [];
-      for (const guard of selectorSource.matchAll(/\bif\(([^{};]+)\)\{?return\b/g)) {
+      const { source, deferred } = normalizeDeferredImports(factory ?? "", selectorSource);
+      for (const guard of source.matchAll(/\bif\(([^{};]+)\)\{?return\b/g)) {
         const parts = guard[1].split("||");
-        const reads = parts.map((part) => part.match(/^([$\w]+)\.get\(([$\w]+(?:\.a)?)\.([$\w]+),([$\w]+)\)$/)).filter(Boolean);
+        const reads = parts.map((part) => part.match(/^([$\w]+)\.get\(([$\w]+)\.([$\w]+),([$\w]+)\)$/)).filter(Boolean);
         // Minifiers emit either (0, state.active)(...) or state.active(...).
         // Normalize only that call prefix; retain the same signal/owner checks.
         const active = parts.map((part) => part
-          .replace(/^\(0,([$\w]+(?:\.a)?\.[$\w]+)\)\(/, "$1(")
-          .match(/^([$\w]+(?:\.a)?)\.([$\w]+)\(([$\w]+)\.get\(\1\.([$\w]+),([$\w]+)\)\)$/)).filter(Boolean);
+          .replace(/^\(0,([$\w]+\.[$\w]+)\)\(/, "$1(")
+          .match(/^([$\w]+)\.([$\w]+)\(([$\w]+)\.get\(\1\.([$\w]+),([$\w]+)\)\)$/)).filter(Boolean);
         for (const read of reads) for (const status of active) {
           if (read[1] !== status[3] || read[2] !== status[1] || read[4] !== status[5]) continue;
-          const state = factory && importedExports(runtime, factory, read[2]);
+          const state = factory && importedExports(runtime, factory, read[2], deferred);
           const busySignal = state?.[read[3]], statusSignal = state?.[status[4]], classify = state?.[status[2]];
           if (busySignal?.kind !== "readable-family" || statusSignal?.kind !== "readable-family" ||
               typeof classify !== "function") continue;
@@ -1700,28 +1719,33 @@
       if (source.includes("editChatGptUserMessage:") && source.includes("promptEdit:")) {
         // The native editor now lives in its own lazy module. Read its imports,
         // keeping the native request resolver instead of reconstructing it.
-        const edit = source.replace(/\(0,([$\w]+(?:\.a)?\.[$\w]+)\)\(/g, "$1(");
+        const { source: normalized, deferred } = normalizeDeferredImports(source);
+        const edit = normalized.replace(/\(0,([$\w]+\.[$\w]+)\)\(/g, "$1(");
         const ref = (pattern) => {
           const matches = [...edit.matchAll(new RegExp(pattern, "g"))];
           if (matches.length !== 1) throw new Error("native edit reference changed");
           const [, alias, name] = matches[0];
-          const id = importedModuleId(source, alias);
+          // A bare call matcher must not capture the tail of an unrelated member chain.
+          if (matches[0][0].startsWith(alias + ".") && edit[matches[0].index - 1] === ".") {
+            throw new Error("native edit import changed");
+          }
+          const id = deferred.get(alias) ?? importedModuleId(source, alias);
           if (id === null) throw new Error("native edit import changed");
-          return [id, name, alias.endsWith(".a")];
+          return [id, name, deferred.has(alias)];
         };
         try {
           return {
             origin: ref('=[$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\),[$\\w]+=null=='),
-            target: ref('get\\(([$\\w]+(?:\\.a)?)\\.([$\\w]+),\\{conversationId:[$\\w]+,messageId:[$\\w]+\\}\\);if\\(null=='),
+            target: ref('get\\(([$\\w]+)\\.([$\\w]+),\\{conversationId:[$\\w]+,messageId:[$\\w]+\\}\\);if\\(null=='),
             build: ref('([$\\w]+)\\.([$\\w]+)\\(\\{(?=[^{}]*\\bmessage:[$\\w]+\\.message)(?=[^{}]*\\bprompt:)(?=[^{}]*\\bsystemHints:)'),
-            resolveHints: ref('(?<![$\\w.])([$\\w]+(?:\\.a)?)\\.([$\\w]+)\\([$\\w]+\\.message,[$\\w]+\\.get,[$\\w]+\\)'),
-            attachments: ref('(?<![$\\w.])([$\\w]+(?:\\.a)?)\\.([$\\w]+)\\([$\\w]+\\.message\\.metadata\\)'),
+            resolveHints: ref('([$\\w]+)\\.([$\\w]+)\\([$\\w]+\\.message,[$\\w]+\\.get,[$\\w]+\\)'),
+            attachments: ref('([$\\w]+)\\.([$\\w]+)\\([$\\w]+\\.message\\.metadata\\)'),
             currentNode: ref('function [$\\w]+\\(\\)\\{return [$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\)\\}'),
             busy: ref('if\\([$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\)\\|\\|![$\\w]+\\.get'),
             status: ref('![$\\w]+\\.[$\\w]+\\([$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\)\\)'),
             classify: ref('!([$\\w]+)\\.([$\\w]+)\\([$\\w]+\\.get'),
-            workTask: ref('\\.session\\$\\)\\|\\|null!=[$\\w]+\\.get\\(([$\\w]+(?:\\.a)?)\\.([$\\w]+),[$\\w]+\\)'),
-            requestContext: ref('let [$\\w]+=([$\\w]+(?:\\.a)?)\\.([$\\w]+)\\([$\\w]+\\.get,[$\\w]+\\),[$\\w]+=[$\\w]+\\.request\\.current'),
+            workTask: ref('\\.session\\$\\)\\|\\|null!=[$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\)'),
+            requestContext: ref('let [$\\w]+=([$\\w]+)\\.([$\\w]+)\\([$\\w]+\\.get,[$\\w]+\\),[$\\w]+=[$\\w]+\\.request\\.current'),
             submit: ref('await ([$\\w]+)\\.([$\\w]+)\\([$\\w]+,\\{(?=[^{}]*\\bisSubmissionCurrent:)(?=[^{}]*\\buserCompletionMessages:)'),
           };
         } catch { return null; }
@@ -1785,10 +1809,7 @@
           const ref = references[key];
           if (!ref) continue;
           const [id, name, deferred] = ref;
-          // Reading the module cache bypasses the native deferred getter.
-          // Initialize only registered dependencies referenced by the editor.
-          if (deferred && !Object.hasOwn(candidate.c, id) && Object.hasOwn(candidate.m, id)) candidate(id);
-          const value = candidate.c[id]?.exports?.[name];
+          const value = moduleExports(candidate, id, deferred)?.[name];
           const callable = key === "build" || key === "attachments" || key === "classify" || key === "submit" || key === "resolveHints" || key === "requestContext";
           if (!value || typeof value !== (callable ? "function" : "object")) return null;
           bound[key] = value;
