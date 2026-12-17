@@ -553,7 +553,8 @@
     const candidates = new Set();
     for (const [id, module] of modules) {
       const factorySource = candidateSource(runtime.m[id]);
-      if (!identityModules.some((identityId) => factorySource.includes(`("${identityId}")`))) continue;
+      if (!identityModules.some((identityId) => factorySource.includes(`("${identityId}")`) ||
+          factorySource.includes(`.zO("${identityId}",8)`))) continue;
       let names;
       try { names = Object.keys(module?.exports ?? {}); } catch { continue; }
       for (const name of names) {
@@ -1306,6 +1307,16 @@
   };
 
   const importedModuleId = (source, alias) => {
+    // Deferred imports expose exports through alias.a. Only follow that
+    // accessor for an unambiguous mode-8 import from this factory's loader.
+    if (alias.endsWith(".a")) {
+      const loader = source.match(/^[^(]*\(\s*[$\w]+\s*,\s*[$\w]+\s*,\s*([$\w]+)\s*\)/)?.[1];
+      const imports = [...source.matchAll(/(?:^|[^$\w.])([$\w]+)\s*=\s*([$\w]+)(\.zO)?\(\s*["']([^"']+)["']\s*(?:,\s*(\d+)\s*)?\)/g)]
+        .filter((match) => match[1] === alias.slice(0, -2));
+      if (imports.length !== 1) return null;
+      const [, , owner, helper, id, mode] = imports[0];
+      return owner === loader && helper && mode === "8" ? id : null;
+    }
     const name = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const imports = [...source.matchAll(new RegExp(
       `(?:^|[^$\\w])${name}\\s*=\\s*[$\\w]+\\(\\s*["']([^"']+)["']\\s*\\)`, "g",
@@ -1547,12 +1558,12 @@
       const matches = [];
       for (const guard of selectorSource.matchAll(/\bif\(([^{};]+)\)\{?return\b/g)) {
         const parts = guard[1].split("||");
-        const reads = parts.map((part) => part.match(/^([$\w]+)\.get\(([$\w]+)\.([$\w]+),([$\w]+)\)$/)).filter(Boolean);
+        const reads = parts.map((part) => part.match(/^([$\w]+)\.get\(([$\w]+(?:\.a)?)\.([$\w]+),([$\w]+)\)$/)).filter(Boolean);
         // Minifiers emit either (0, state.active)(...) or state.active(...).
         // Normalize only that call prefix; retain the same signal/owner checks.
         const active = parts.map((part) => part
-          .replace(/^\(0,([$\w]+\.[$\w]+)\)\(/, "$1(")
-          .match(/^([$\w]+)\.([$\w]+)\(([$\w]+)\.get\(\1\.([$\w]+),([$\w]+)\)\)$/)).filter(Boolean);
+          .replace(/^\(0,([$\w]+(?:\.a)?\.[$\w]+)\)\(/, "$1(")
+          .match(/^([$\w]+(?:\.a)?)\.([$\w]+)\(([$\w]+)\.get\(\1\.([$\w]+),([$\w]+)\)\)$/)).filter(Boolean);
         for (const read of reads) for (const status of active) {
           if (read[1] !== status[3] || read[2] !== status[1] || read[4] !== status[5]) continue;
           const state = factory && importedExports(runtime, factory, read[2]);
@@ -1689,28 +1700,28 @@
       if (source.includes("editChatGptUserMessage:") && source.includes("promptEdit:")) {
         // The native editor now lives in its own lazy module. Read its imports,
         // keeping the native request resolver instead of reconstructing it.
-        const edit = source.replace(/\(0,([$\w]+\.[$\w]+)\)\(/g, "$1(");
+        const edit = source.replace(/\(0,([$\w]+(?:\.a)?\.[$\w]+)\)\(/g, "$1(");
         const ref = (pattern) => {
           const matches = [...edit.matchAll(new RegExp(pattern, "g"))];
           if (matches.length !== 1) throw new Error("native edit reference changed");
           const [, alias, name] = matches[0];
           const id = importedModuleId(source, alias);
           if (id === null) throw new Error("native edit import changed");
-          return [id, name];
+          return [id, name, alias.endsWith(".a")];
         };
         try {
           return {
             origin: ref('=[$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\),[$\\w]+=null=='),
-            target: ref('get\\(([$\\w]+)\\.([$\\w]+),\\{conversationId:[$\\w]+,messageId:[$\\w]+\\}\\);if\\(null=='),
+            target: ref('get\\(([$\\w]+(?:\\.a)?)\\.([$\\w]+),\\{conversationId:[$\\w]+,messageId:[$\\w]+\\}\\);if\\(null=='),
             build: ref('([$\\w]+)\\.([$\\w]+)\\(\\{(?=[^{}]*\\bmessage:[$\\w]+\\.message)(?=[^{}]*\\bprompt:)(?=[^{}]*\\bsystemHints:)'),
-            resolveHints: ref('([$\\w]+)\\.([$\\w]+)\\([$\\w]+\\.message,[$\\w]+\\.get,[$\\w]+\\)'),
-            attachments: ref('([$\\w]+)\\.([$\\w]+)\\([$\\w]+\\.message\\.metadata\\)'),
+            resolveHints: ref('(?<![$\\w.])([$\\w]+(?:\\.a)?)\\.([$\\w]+)\\([$\\w]+\\.message,[$\\w]+\\.get,[$\\w]+\\)'),
+            attachments: ref('(?<![$\\w.])([$\\w]+(?:\\.a)?)\\.([$\\w]+)\\([$\\w]+\\.message\\.metadata\\)'),
             currentNode: ref('function [$\\w]+\\(\\)\\{return [$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\)\\}'),
             busy: ref('if\\([$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\)\\|\\|![$\\w]+\\.get'),
             status: ref('![$\\w]+\\.[$\\w]+\\([$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\)\\)'),
             classify: ref('!([$\\w]+)\\.([$\\w]+)\\([$\\w]+\\.get'),
-            workTask: ref('\\.session\\$\\)\\|\\|null!=[$\\w]+\\.get\\(([$\\w]+)\\.([$\\w]+),[$\\w]+\\)'),
-            requestContext: ref('let [$\\w]+=([$\\w]+)\\.([$\\w]+)\\([$\\w]+\\.get,[$\\w]+\\),[$\\w]+=[$\\w]+\\.request\\.current'),
+            workTask: ref('\\.session\\$\\)\\|\\|null!=[$\\w]+\\.get\\(([$\\w]+(?:\\.a)?)\\.([$\\w]+),[$\\w]+\\)'),
+            requestContext: ref('let [$\\w]+=([$\\w]+(?:\\.a)?)\\.([$\\w]+)\\([$\\w]+\\.get,[$\\w]+\\),[$\\w]+=[$\\w]+\\.request\\.current'),
             submit: ref('await ([$\\w]+)\\.([$\\w]+)\\([$\\w]+,\\{(?=[^{}]*\\bisSubmissionCurrent:)(?=[^{}]*\\buserCompletionMessages:)'),
           };
         } catch { return null; }
@@ -1766,15 +1777,18 @@
       } catch { return null; }
     };
 
-    const bindEditReferences = (cache, references) => {
+    const bindEditReferences = (candidate, references) => {
       if (!references) return null;
       const bound = { resolveHints: null };
       try {
         for (const key in references) {
           const ref = references[key];
           if (!ref) continue;
-          const [id, name] = ref;
-          const value = cache[id]?.exports?.[name];
+          const [id, name, deferred] = ref;
+          // Reading the module cache bypasses the native deferred getter.
+          // Initialize only registered dependencies referenced by the editor.
+          if (deferred && !Object.hasOwn(candidate.c, id) && Object.hasOwn(candidate.m, id)) candidate(id);
+          const value = candidate.c[id]?.exports?.[name];
           const callable = key === "build" || key === "attachments" || key === "classify" || key === "submit" || key === "resolveHints" || key === "requestContext";
           if (!value || typeof value !== (callable ? "function" : "object")) return null;
           bound[key] = value;
@@ -1782,14 +1796,14 @@
       } catch { return null; }
       return bound;
     };
-    const resolveNative = (candidate) => bindEditReferences(candidate?.c, readEditReferences(findEditFactory(candidate?.m)));
+    const resolveNative = (candidate) => bindEditReferences(candidate, readEditReferences(findEditFactory(candidate?.m)));
 
     const discoverNative = () => {
       if (native || !runtime) return native;
-      const { m: factories, c: cache } = runtime;
+      const { m: factories } = runtime;
       const factoryCount = Object.keys(factories).length;
       if (factoryScan?.table.deref() !== factories || factoryScan.count !== factoryCount) {
-        // Keep only module IDs and export names, never module source text.
+        // Keep only import references, never module source text.
         const imports = [];
         const references = readEditReferences(findEditFactory(factories, (source) => {
           if (editImport || !source.includes("editChatGptUserMessage")) return;
@@ -1799,7 +1813,7 @@
         const lazy = !references && imports.length === 1 ? imports[0] : null;
         factoryScan = { table: new WeakRef(factories), count: factoryCount, references, lazy };
       }
-      native = bindEditReferences(cache, factoryScan.references);
+      native = bindEditReferences(runtime, factoryScan.references);
       if (native) factoryScan = null;
       return native;
     };
@@ -1951,12 +1965,12 @@
         return factory(module, exports, localRequire);
       };
       wrappedFactories.add(wrapped);
-      originalFactories.set(wrapped, factory);
+      originalFactories.set(wrapped, originalFactories.get(factory) ?? factory);
       return wrapped;
     };
     const wrapMessageUiFactory = (factory) => {
-      // Only this message UI module receives the JSX facade. Other modules keep their
-      // original runtime; no message, draft or Work-origin state is rewritten.
+      // Only the message UI and turn row receive the JSX facade. Other modules keep
+      // their original runtime; no message, draft or Work-origin state is rewritten.
       const wrapped = function workMessageUiFactory(module, exports, require) {
         const imports = new WeakMap();
         const messageComponents = new WeakMap();
@@ -1982,6 +1996,7 @@
           // Restore only our owned editable Work item, preserving native handlers.
           if (props?.isWorkConversation === true && !props.isReadOnly && !props.isTemporaryChat &&
               props.conversationType === "primary" && props.item?.type === "user-message" && !props.item.isToolOutput &&
+              props.item.targetedReplyLabel == null && !props.item.chatGptFileAttachments?.some((file) => file.isBigPaste) &&
               Object.hasOwn(props, "onEditUserMessage") && props.onEditUserMessage == null &&
               props.onEditWorkFollowup == null && callbacks.has(props.conversationId)) {
             props = { ...props, onEditUserMessage: callbacks.get(props.conversationId) };
@@ -2020,6 +2035,16 @@
         const [id, factory] = messages[0];
         if (cache?.[id]) warn("The native Work message UI is already initialized; reload with the updated extension.");
         else factories[id] = wrapMessageUiFactory(factory);
+        // The turn row can live in a separate factory in the same chunk.
+        // Wrapping the message UI alone then misses the edit callback filter.
+        const rows = entries.filter(([, candidate]) => {
+          const source = sourceOf(candidate);
+          return source.includes("isLatestActorMessage:") &&
+            /onEditUserMessage:[^,{}]*\?[^,{}]*:void 0,onEditWorkFollowup:/.test(source);
+        });
+        if (rows.length === 1 && rows[0][0] !== id && !cache?.[rows[0][0]]) {
+          factories[rows[0][0]] = wrapMessageUiFactory(rows[0][1]);
+        }
         messageUiInstalled = true;
       }
       const matches = entries.filter(([, factory]) =>
@@ -2030,8 +2055,9 @@
         actionsInstalled = true;
         return true;
       }
-      const [id, factory] = matches[0];
-      factories[id] = wrapFactory(factory);
+      // The action builder can share a factory with the row wrapped above.
+      const [id] = matches[0];
+      factories[id] = wrapFactory(factories[id]);
       actionsInstalled = true;
       return true;
     };
