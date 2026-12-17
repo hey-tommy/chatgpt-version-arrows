@@ -550,11 +550,12 @@
     const identityModules = Object.entries(runtime.m)
       .filter(([, factory]) => candidateSource(factory).includes('"local-chatgpt:"'))
       .map(([id]) => id);
+    const deferred = deferredImportNames(runtime);
     const candidates = new Set();
     for (const [id, module] of modules) {
       const factorySource = candidateSource(runtime.m[id]);
       if (!identityModules.some((identityId) => factorySource.includes(`("${identityId}")`) ||
-          factorySource.includes(`.zO("${identityId}",8)`))) continue;
+          (deferred && factorySource.includes(`.${deferred.helper}("${identityId}",8)`)))) continue;
       let names;
       try { names = Object.keys(module?.exports ?? {}); } catch { continue; }
       for (const name of names) {
@@ -1314,20 +1315,41 @@
     const ids = new Set(imports.map((match) => match[1]));
     return ids.size === 1 ? ids.values().next().value : null;
   };
+  // Rspack's deferred getter caches exports under its own property name.
+  // Match that relationship in source; probing runtime functions can have
+  // side effects, and reading the getter initializes the module.
+  const deferredNames = new WeakMap();
+  const deferredImportNames = (candidate) => {
+    if (deferredNames.has(candidate)) return deferredNames.get(candidate);
+    let names = null;
+    for (const [helper, { value }] of Object.entries(Object.getOwnPropertyDescriptors(candidate))) {
+      if (typeof value !== "function") continue;
+      const getter = candidateSource(value).match(
+        /\bget\s+([$\w]+)\s*\(\s*\)\s*\{([^{}]*)Object\.defineProperty\(\s*this\s*,\s*["']\1["']\s*,\s*\{\s*value\s*:/,
+      );
+      if (!getter || !getter[2].includes(".__esModule") || !/(?:\b8\s*&\s*[$\w]+|[$\w]+\s*&\s*8\b)/.test(getter[2])) continue;
+      if (names) { names = null; break; }
+      names = { helper, accessor: getter[1] };
+    }
+    deferredNames.set(candidate, names);
+    return names;
+  };
   // Normalize alias.getter.name to a distinct alias.name so the existing
   // matchers handle deferred imports without rewriting ordinary member chains.
-  const normalizeDeferredImports = (factory, source = factory) => {
+  const normalizeDeferredImports = (candidate, factory, source = factory) => {
     const deferred = new Map();
+    const names = deferredImportNames(candidate);
     const loader = factory.match(/^[^(]*\(\s*[$\w]+\s*,\s*[$\w]+\s*,\s*([$\w]+)\s*\)/)?.[1];
-    if (!loader || !factory.includes(".zO(")) return { source, deferred };
+    if (!names || !loader || !factory.includes("." + names.helper + "(")) return { source, deferred };
     const aliases = new Map();
     for (const [, alias, owner, helper, id, mode] of factory.matchAll(
-      /(?:^|[^$\w.])([$\w]+)\s*=\s*([$\w]+)(\.zO)?\(\s*["']([^"']+)["']\s*(?:,\s*(\d+)\s*)?\)/g,
+      /(?:^|[^$\w.])([$\w]+)\s*=\s*([$\w]+)(?:\.([$\w]+))?\(\s*["']([^"']+)["']\s*(?:,\s*(\d+)\s*)?\)/g,
     )) {
-      const valid = owner === loader && helper && mode === "8" && !aliases.has(alias);
+      const valid = owner === loader && helper === names.helper && mode === "8" && !aliases.has(alias);
       aliases.set(alias, valid ? id : null);
     }
-    const normalized = source.replace(/(?<![$\w.])([$\w]+)\.a\./g, (match, alias) => {
+    const normalized = source.replace(/(?<![$\w.])([$\w]+)\.([$\w]+)\./g, (match, alias, accessor) => {
+      if (accessor !== names.accessor) return match;
       const id = aliases.get(alias);
       const name = "__vaLazy_" + alias;
       if (!id || factory.includes(name)) return match;
@@ -1574,7 +1596,7 @@
       const factory = switcherModuleIds.map(id => candidateSource(runtime.m?.[id]))
         .find(source => source.replace(/\s+/g, "").includes(selectorSource));
       const matches = [];
-      const { source, deferred } = normalizeDeferredImports(factory ?? "", selectorSource);
+      const { source, deferred } = normalizeDeferredImports(runtime, factory ?? "", selectorSource);
       for (const guard of source.matchAll(/\bif\(([^{};]+)\)\{?return\b/g)) {
         const parts = guard[1].split("||");
         const reads = parts.map((part) => part.match(/^([$\w]+)\.get\(([$\w]+)\.([$\w]+),([$\w]+)\)$/)).filter(Boolean);
@@ -1713,13 +1735,13 @@
       return match;
     };
 
-    const readEditReferences = (factory) => {
+    const readEditReferences = (factory, candidate = runtime) => {
       if (!factory) return null;
       const source = sourceOf(factory);
       if (source.includes("editChatGptUserMessage:") && source.includes("promptEdit:")) {
         // The native editor now lives in its own lazy module. Read its imports,
         // keeping the native request resolver instead of reconstructing it.
-        const { source: normalized, deferred } = normalizeDeferredImports(source);
+        const { source: normalized, deferred } = normalizeDeferredImports(candidate, source);
         const edit = normalized.replace(/\(0,([$\w]+\.[$\w]+)\)\(/g, "$1(");
         const ref = (pattern) => {
           const matches = [...edit.matchAll(new RegExp(pattern, "g"))];
@@ -1817,7 +1839,7 @@
       } catch { return null; }
       return bound;
     };
-    const resolveNative = (candidate) => bindEditReferences(candidate, readEditReferences(findEditFactory(candidate?.m)));
+    const resolveNative = (candidate) => bindEditReferences(candidate, readEditReferences(findEditFactory(candidate?.m), candidate));
 
     const discoverNative = () => {
       if (native || !runtime) return native;
